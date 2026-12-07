@@ -1,0 +1,15 @@
+name: "Select: save"
+description: >-
+  Saves the record the select action left for the job, once the job has succeeded. Used by
+  the select action; not meant to be used on its own.
+
+inputs:
+  request:
+    description: "The file that holds the request to send."
+    required: true
+
+runs:
+  using: "node24"
+  main: "main.mts"
+  post: "post.mts"
+  post-if: success()
