@@ -1,0 +1,159 @@
+name: "Select"
+description: >-
+  Skips the job's remaining steps when an earlier run of the same job passed on the same
+  files. Goes right after the checkout. The record is saved to Blacksmith's record store
+  when the job succeeds; any runner but a Blacksmith one runs the job. With `mode: plan` it
+  decides for other jobs instead, and they save their own record with `mode: save`.
+
+inputs:
+  paths:
+    description: >-
+      Path patterns, one per line, the job depends on. Defaults to the workflow's
+      `on.<event>.paths`.
+    default: ""
+  key:
+    description: >-
+      Tells apart jobs that share a workflow, job id and matrix leg: a record is only reused
+      by a job with the same key. Required in a reusable workflow, where it should name the
+      call, for example `toJSON(inputs)`.
+    default: ""
+  job-key:
+    description: >-
+      Tells apart the legs of a matrix beyond their matrix values: a leg only reads the record
+      of a leg with the same matrix values, number of legs and job key. Use
+      `strategy.job-index` when legs share their matrix values, or the whole matrix when it is
+      computed by an earlier job.
+    default: ""
+  stable-shards:
+    description: >-
+      States that a matrix leg does the same work whenever the files are the same, so a leg
+      is skipped on its own earlier pass. Without it a leg is skipped only when every leg of
+      one earlier run passed on the same files.
+    default: "false"
+  mode:
+    description: >-
+      `plan` decides for the jobs in `jobs` instead of this one and skips nothing: it sets the
+      `skip` and `plan` outputs. `save`, as the last step of a planned job, saves the job's
+      record from `plan`.
+    default: ""
+  jobs:
+    description: >-
+      With `mode: plan`, the jobs to decide for: a mapping of job id to the list of path
+      patterns the job depends on. A job id with no list uses the workflow's
+      `on.<event>.paths`.
+    default: ""
+  plan:
+    description: "With `mode: save`, the `plan` output of the plan step."
+    default: ""
+
+outputs:
+  skip:
+    description: >-
+      With `mode: plan`, a JSON list of the ids of the jobs an earlier run passed on the same
+      files. Always a list, so `fromJSON` reads it.
+    value: ${{ steps.select.outputs.skip }}
+  plan:
+    description: "With `mode: plan`, what the planned jobs pass to `mode: save` as `plan`."
+    value: ${{ steps.select.outputs.plan }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compare the files the job depends on with the record of an earlier run
+      id: select
+      # only these events filter by path; any other one would match on the commit alone.
+      # A plan still runs, for its `skip` output, and a save does nothing without a plan
+      if: github.event_name == 'pull_request' || github.event_name == 'push' || inputs.mode != ''
+      shell: bash
+      env:
+        SELECT: ${{ github.action_path }}/select.mts
+        SAVE: ${{ runner.temp }}/select/save.json
+        WORKFLOW_REF: ${{ github.workflow_ref }}
+        JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+        JOB_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+        JOB_WORKFLOW_PATH: ${{ job.workflow_file_path }}
+        JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        REPOSITORY: ${{ github.repository }}
+        KEY: ${{ inputs.key }}
+        EVENT_NAME: ${{ github.event_name }}
+        JOB: ${{ github.job }}
+        MATRIX_FILE: ${{ runner.temp }}/select/matrix.json
+        JOB_KEY_FILE: ${{ runner.temp }}/select/job-key
+        JOB_TOTAL: ${{ strategy.job-total }}
+        PATHS: ${{ inputs.paths }}
+        REF: ${{ github.ref }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        STABLE_SHARDS: ${{ inputs.stable-shards == 'true' && '--stable-shards' || '' }}
+        MODE: ${{ inputs.mode }}
+        JOBS_FILE: ${{ runner.temp }}/select/jobs
+        PLAN_FILE: ${{ runner.temp }}/select/plan
+      run: |
+        # the jobs that read `skip` need a list whatever happens below; a later write replaces it
+        if [ "$MODE" = plan ]; then echo 'skip=[]' >> "$GITHUB_OUTPUT"; fi
+        # a job select could not decide for still counts: it reports why, as select.mts reports a decision
+        failed() {
+          echo "::warning::select $2; the job runs"
+          [ -n "${BLACKSMITH_AGENT_ADDR:-}" ] && [ -n "${BLACKSMITH_METRICS_HTTP_PORT:-}" ] && [ -n "${BLACKSMITH_VM_TOKEN:-}" ] || return 0
+          escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+          report="{\"workflow_ref\":\"$(escape "$WORKFLOW_REF")\",\"job\":\"$(escape "$JOB")\",\"event\":\"$EVENT_NAME\",\"run_id\":$RUN_ID,\"run_attempt\":$RUN_ATTEMPT,\"would_skip\":false,\"skipped\":false,\"error\":\"$1\"}"
+          echo "select-report $report"
+          curl --silent --max-time 2 --output /dev/null -H 'content-type: application/json' \
+            -H "x-blacksmith-vm-token: $BLACKSMITH_VM_TOKEN" \
+            --data "{\"Timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"Group\":\"job_selection\",\"Type\":\"decision\",\"Selector\":\"$GITHUB_REPOSITORY_ID\",\"Value\":0,\"JSON\":$report}" \
+            "http://$BLACKSMITH_AGENT_ADDR:$BLACKSMITH_METRICS_HTTP_PORT/metrics" || true
+        }
+        called=()
+        if [ -n "$JOB_WORKFLOW_REF" ] && [ "$JOB_WORKFLOW_REF" != "$WORKFLOW_REF" ]; then
+          # a plan names jobs by id, and a job of a reusable workflow can share its id with one of the caller
+          if [ -n "$MODE" ]; then
+            failed reusable_workflow "does not support \`mode: $MODE\` in a reusable workflow"
+            exit 0
+          fi
+          # two calls of a reusable workflow share the caller's workflow and the job id: only `key` tells them apart
+          if [ -z "$KEY" ]; then
+            failed missing_key 'needs its `key` input in a reusable workflow'
+            exit 0
+          fi
+          called=(--repository "$REPOSITORY" --called-repository "$JOB_WORKFLOW_REPOSITORY" \
+            --called-path "$JOB_WORKFLOW_PATH" --called-sha "$JOB_WORKFLOW_SHA")
+        fi
+        # select.mts needs a node that strips types; the job's own node stays untouched
+        for candidate in node "$RUNNER_TOOL_CACHE"/node/2[4-9].*/*/bin/node; do
+          if "$candidate" -e 'process.exit(process.features.typescript ? 0 : 1)' 2>/dev/null; then
+            node="$candidate"
+            break
+          fi
+        done
+        if [ -z "${node:-}" ]; then
+          failed no_node 'found no node that runs TypeScript'
+          exit 0
+        fi
+        mkdir -p "$(dirname "$MATRIX_FILE")"
+        # inlined here, not in env or an argument: Linux caps each of those at 128 KiB
+        cat > "$MATRIX_FILE" <<'SELECT_MATRIX'
+        ${{ toJSON(matrix) }}
+        SELECT_MATRIX
+        # as JSON it is one quoted line, which cannot end the here-document
+        cat > "$JOB_KEY_FILE" <<'SELECT_JOB_KEY'
+        ${{ toJSON(inputs.job-key) }}
+        SELECT_JOB_KEY
+        cat > "$JOBS_FILE" <<'SELECT_JOBS'
+        ${{ toJSON(inputs.jobs) }}
+        SELECT_JOBS
+        cat > "$PLAN_FILE" <<'SELECT_PLAN'
+        ${{ toJSON(inputs.plan) }}
+        SELECT_PLAN
+        "$node" "$SELECT" --workflow-ref "$WORKFLOW_REF" --event "$EVENT_NAME" --job "$JOB" \
+          --matrix-file "$MATRIX_FILE" --job-key-file "$JOB_KEY_FILE" --job-total "$JOB_TOTAL" --paths "$PATHS" --key="$KEY" "${called[@]}" \
+          --ref "$REF" --pull-request "$PULL_REQUEST" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+          --save "$SAVE" $STABLE_SHARDS --mode="$MODE" --jobs-file "$JOBS_FILE" --plan-file "$PLAN_FILE" \
+          || failed crashed 'could not compare the files'
+
+    - name: Save the record when the job succeeds
+      if: steps.select.outputs.save != ''
+      # its post step sends the request; pinned to a commit, so a pinned action runs a pinned save
+      uses: useblacksmith/select/save@bb78cee0300bebb5136ef232086d0c7743255fe0
+      with:
+        request: ${{ steps.select.outputs.save }}
